@@ -41391,6 +41391,199 @@ mod tests {
         );
     }
 
+    /// W18 (RED -> GREEN) — a queue of CORPSES must not read as a queue being
+    /// SERVED.
+    ///
+    /// CI runs 33129086895 (default) and 33129095516 (armed), both at 52a734b,
+    /// scenario 09 (rolling restart) failed with `migrations still active after
+    /// 120s`. The archived `node1_migration_status.json` held 1128 tasks in
+    /// `Preparing` and 24 in `Streaming` (armed: 369/86 on node1, 253/46 on
+    /// node2) — and EVERY one of them, in BOTH states, at `bytes_sent == 0`,
+    /// `migrated_records == 0`, `total_records == 0`. The `Streaming` tasks
+    /// were themselves stranded: they were orphans of a superseded topology
+    /// version whose target (node2) reported `active_count=0` and no inbound
+    /// entry for any of them, so nothing would ever complete them. The rest of
+    /// the topology had converged (`masters=4096/4096, handoffs=0, inbound=0`).
+    ///
+    /// The pre-W18 candidate filter emptied the set from both ends: the
+    /// `Streaming` corpses made `queue_is_being_served` true, which excluded
+    /// every `Preparing` task, and `Streaming` itself fell through to
+    /// `_ => false`. `teraslab_migration_stranded_reaped_total` and
+    /// `teraslab_migration_stranded_held_off` were 0 on every node and the
+    /// server logs contain no strand/reap line at all — the reaper never had a
+    /// candidate to consider.
+    ///
+    /// `Streaming` carries no liveness on its own (see
+    /// [`task_is_stranded_candidate`]); the pipeline-advance clock is what
+    /// separates a served queue from a frozen one, and here it is frozen.
+    #[test]
+    fn stranded_reap_fires_on_a_frozen_queue_whose_streaming_tasks_are_corpses() {
+        let self_id = NodeId(1);
+        let no_keys = std::collections::HashSet::new();
+        let mut mgr = MigrationManager::new();
+        let tasks: Vec<MigrationTask> = (0..24u16)
+            .map(|shard| MigrationTask {
+                shard,
+                from_node: self_id,
+                to_node: NodeId(2),
+                is_master: true,
+            })
+            .collect();
+        mgr.start_outbound(&tasks, self_id, &no_keys);
+        // The CI minority: Phase 1 stamped the snapshot sequence (-> Streaming)
+        // and the worker then died on the superseded epoch without sending a
+        // byte. Same shape as the 24-of-1152 on node1.
+        for task in &tasks[..3] {
+            mgr.set_snapshot_sequence(task, 7);
+        }
+        assert!(
+            mgr.active_migrations()
+                .iter()
+                .all(|p| p.bytes_sent == 0 && p.migrated_records == 0),
+            "the CI shape is zero-progress in BOTH states",
+        );
+        assert_eq!(
+            mgr.active_migrations()
+                .iter()
+                .filter(|p| p.state == crate::cluster::migration::MigrationState::Streaming)
+                .count(),
+            3,
+            "a minority must be in Streaming — that is what emptied the set",
+        );
+
+        let mut dwell = std::collections::HashMap::new();
+        let mut last_advances = 0u64;
+        let t0 = std::time::Instant::now();
+        assert!(
+            reap_pass(&mgr, &mut last_advances, &mut dwell, t0)
+                .due
+                .is_empty(),
+            "nothing has dwelt yet on the first pass",
+        );
+        // Nothing advances: no handshake lands, no fence is raised, no task
+        // completes. That is the whole of the evidence, and it is decisive.
+        let pass = reap_pass(
+            &mgr,
+            &mut last_advances,
+            &mut dwell,
+            t0 + STRANDED_TASK_REAP_AFTER,
+        );
+        assert_eq!(
+            reaped_shards(&pass),
+            (0..24u16).collect::<Vec<u16>>(),
+            "a frozen queue must be reaped whole — leaving the Streaming \
+             corpses behind pins active_migrations above zero forever",
+        );
+    }
+
+    /// W18 safety — the live drain must still be untouchable.
+    ///
+    /// Scenario 09 had node3 mid-drain with 2904 genuinely-live tasks (1680
+    /// `Preparing`, 1224 `Streaming`), every one at `total_records == 0`,
+    /// queued behind a bounded worker pool. A previous wave destroyed 4877
+    /// in-flight tasks by reaping on dwell alone. Here the pipeline is visibly
+    /// advancing — handshakes land and queued tasks enter `Streaming` — so the
+    /// idle clock never runs out and NOTHING may be reaped, in either state,
+    /// however long the wall clock runs.
+    #[test]
+    fn stranded_reap_spares_a_2904_task_drain_while_the_pipeline_advances() {
+        let self_id = NodeId(1);
+        let no_keys = std::collections::HashSet::new();
+        let mut mgr = MigrationManager::new();
+        let tasks: Vec<MigrationTask> = (0..2904u16)
+            .map(|shard| MigrationTask {
+                shard,
+                from_node: self_id,
+                to_node: NodeId(2),
+                is_master: true,
+            })
+            .collect();
+        mgr.start_outbound(&tasks, self_id, &no_keys);
+        for task in &tasks[..1224] {
+            mgr.set_snapshot_sequence(task, 7);
+        }
+
+        let mut dwell = std::collections::HashMap::new();
+        let mut last_advances = 0u64;
+        let t0 = std::time::Instant::now();
+        assert!(
+            reap_pass(&mgr, &mut last_advances, &mut dwell, t0)
+                .due
+                .is_empty(),
+        );
+        // Four passes at 40 s apart — each one well past the 45 s deadline on
+        // wall clock since the drain began — with one handshake landing and one
+        // queued task promoted between each.
+        for round in 0..4usize {
+            mgr.mark_complete(&tasks[round]);
+            mgr.set_snapshot_sequence(&tasks[1224 + round], 9);
+            let pass = reap_pass(
+                &mgr,
+                &mut last_advances,
+                &mut dwell,
+                t0 + Duration::from_secs(40 * (round as u64 + 1)),
+            );
+            assert!(
+                pass.due.is_empty(),
+                "round {round}: reaped {} task(s) out of a live drain: {:?}",
+                pass.due.len(),
+                &pass.due[..pass.due.len().min(4)],
+            );
+        }
+    }
+
+    /// W18 — the per-task zero-progress filter, restored to load-bearing by
+    /// wiring `record_progress` into the baseline stream.
+    ///
+    /// Before W18 `record_progress` had no production caller, so `bytes_sent`
+    /// and `migrated_records` were zero on every live task and this filter
+    /// excluded nothing. With the sink wired, a worker that has put bytes on
+    /// the wire is evidence of itself: it is spared even when the rest of the
+    /// pipeline has gone quiet around it, which is the guard that makes
+    /// `Streaming` safe to consider at all.
+    #[test]
+    fn stranded_reap_spares_a_streaming_task_that_is_moving_bytes() {
+        let self_id = NodeId(1);
+        let no_keys = std::collections::HashSet::new();
+        let mut mgr = MigrationManager::new();
+        let live = MigrationTask {
+            shard: 7,
+            from_node: self_id,
+            to_node: NodeId(2),
+            is_master: true,
+        };
+        let dead = MigrationTask {
+            shard: 8,
+            from_node: self_id,
+            to_node: NodeId(2),
+            is_master: true,
+        };
+        mgr.start_outbound(&[live.clone(), dead.clone()], self_id, &no_keys);
+        mgr.set_snapshot_sequence(&live, 7);
+        mgr.set_snapshot_sequence(&dead, 7);
+        mgr.record_progress(&live, 128, 65_536);
+
+        let mut dwell = std::collections::HashMap::new();
+        let mut last_advances = 0u64;
+        let t0 = std::time::Instant::now();
+        assert!(
+            reap_pass(&mgr, &mut last_advances, &mut dwell, t0)
+                .due
+                .is_empty(),
+        );
+        let pass = reap_pass(
+            &mgr,
+            &mut last_advances,
+            &mut dwell,
+            t0 + STRANDED_TASK_REAP_AFTER,
+        );
+        assert_eq!(
+            reaped_shards(&pass),
+            vec![8],
+            "the byte-moving task must be spared and the silent one reaped",
+        );
+    }
+
     /// W17 P2 — the hold-off has no ceiling, so it must not be SILENT.
     ///
     /// A pipeline that keeps advancing keeps resetting the idle clock, which is
