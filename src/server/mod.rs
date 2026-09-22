@@ -3399,7 +3399,10 @@ mod tests {
         });
 
         assert!(
-            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            matches!(
+                rx.recv_timeout(Duration::from_millis(300)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
             "the wake ran while a worker held the queue lock — a notify sent \
              there lands between the closed check and the park, and is lost",
         );
