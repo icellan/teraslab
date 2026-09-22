@@ -2105,9 +2105,14 @@ fn fail_migration_task_current_epoch(
         // an EMPTY fenced-shard set, holding `active_migrations` at 2 for the
         // full 120 s wait after everything else had converged.
         //
-        // `mark_failed` only touches the migration manager (state, fence bitmap,
-        // dual-write window); the shard-table rollback is the separate `action`
-        // below, which we correctly skip.
+        // `mark_failed_exact` only touches the migration manager (state, fence
+        // bitmap, dual-write window); the shard-table rollback is the separate
+        // `action` below, which we correctly skip.
+        //
+        // W18b I-3 — both branches resolve the entry by the FULL identity, the
+        // same one `tracked` is checked by. `mark_failed` matches only
+        // (shard, from, to), so with a master/replica twin on those endpoints it
+        // failed whichever twin came first in `active` — possibly the live one.
         {
             let mut mgr = migration.lock();
             let tracked = mgr.active_migrations().iter().any(|p| {
@@ -2117,7 +2122,7 @@ fn fail_migration_task_current_epoch(
                     && p.is_master == task.is_master
             });
             if tracked {
-                mgr.mark_failed(task);
+                mgr.mark_failed_exact(task);
                 if !mgr.is_shard_fenced(task.shard) {
                     fenced_bm.clear(task.shard);
                 }
@@ -2148,7 +2153,7 @@ fn fail_migration_task_current_epoch(
             );
             return false;
         }
-        mgr.mark_failed(task);
+        mgr.mark_failed_exact(task);
         if !mgr.is_shard_fenced(task.shard) {
             fenced_bm.clear(task.shard);
         }
@@ -28530,6 +28535,79 @@ mod tests {
         assert!(!mgr.is_shard_fenced(shard));
         assert!(!fenced_bm.test(shard));
         assert!(!migrating_bm.test(shard));
+    }
+
+    /// W18b I-3 — failing a task must fail THAT task, not its twin.
+    ///
+    /// A master handoff and a replica backfill can share one
+    /// (shard, from, to). `fail_migration_task_current_epoch` decides whether
+    /// the task is tracked by the full identity (`is_master` included), so the
+    /// failure it then applies must resolve the same way. `mark_failed` looks
+    /// the entry up by (shard, from, to) only and returns whichever twin is
+    /// first in `active`. Here that is the replica, so failing the idle master
+    /// used to mark the live replica `Failed` and leave the master behind.
+    /// Both branches are pinned: the current-epoch one and the stale-epoch
+    /// retirement.
+    #[test]
+    fn failing_a_migration_task_fails_the_named_twin_not_the_first_match() {
+        use crate::cluster::migration::MigrationState;
+        let shard = 7;
+        let master = MigrationTask {
+            shard,
+            from_node: NodeId(1),
+            to_node: NodeId(2),
+            is_master: true,
+        };
+        let replica = MigrationTask {
+            is_master: false,
+            ..master.clone()
+        };
+        // (task epoch, table version): current, then stale.
+        for (task_epoch, table_version) in [(3u64, 3u64), (2, 3)] {
+            let shard_table = Arc::new(ShardTableLock::new(ShardTable::compute_with_epoch(
+                &[NodeId(1), NodeId(2)],
+                2,
+                table_version,
+                1,
+            )));
+            let migration = Arc::new(Mutex::new(MigrationManager::new()));
+            let fenced_bm = Arc::new(crate::cluster::migration::AtomicShardBitmap::new());
+            let migrating_bm = Arc::new(crate::cluster::migration::AtomicShardBitmap::new());
+            // Replica FIRST, so the (shard, from, to) lookup finds it first.
+            migration.lock().start_outbound(
+                &[replica.clone(), master.clone()],
+                NodeId(1),
+                &std::collections::HashSet::new(),
+            );
+
+            fail_migration_task_current_epoch(
+                &migration,
+                &shard_table,
+                &fenced_bm,
+                &migrating_bm,
+                &master,
+                task_epoch,
+                FailedTaskTableAction::None,
+            );
+
+            let mgr = migration.lock();
+            let state_of = |is_master: bool| {
+                mgr.active_migrations()
+                    .iter()
+                    .find(|p| p.shard == shard && p.is_master == is_master)
+                    .map(|p| p.state.clone())
+            };
+            assert_eq!(
+                state_of(true),
+                Some(MigrationState::Failed),
+                "epoch {task_epoch}/{table_version}: the NAMED task (master) must be failed",
+            );
+            assert_eq!(
+                state_of(false),
+                Some(MigrationState::Preparing),
+                "epoch {task_epoch}/{table_version}: the live twin (replica) must be untouched",
+            );
+        }
     }
 
     /// Issue #46: build two active outbound tasks and drive the fail-safe gate.
