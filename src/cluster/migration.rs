@@ -2303,7 +2303,8 @@ impl MigrationManager {
         }
     }
 
-    /// Mark records as migrated for a task identified by (shard, from, to).
+    /// Mark records as migrated for the task with `task`'s full identity
+    /// (shard, from, to, is_master).
     ///
     /// W18 — called from `stream_shard_baseline` and `send_delta_ops` once per
     /// ACKED sub-batch/chunk. This is PER-TASK liveness: the stranded-task
@@ -2318,13 +2319,10 @@ impl MigrationManager {
     /// The global counter stays what W17 defined it to be: forward STATE
     /// transitions of the pipeline.
     pub fn record_progress(&mut self, task: &MigrationTask, records: u64, bytes: u64) {
-        // W18 — EXACT identity: see `find_task_exact_mut`. The label below is
-        // read off the same entry that is credited, so the bytes metric and
-        // `/status` cannot disagree with the reaper about which task moved.
-        let is_master = self
-            .find_task_exact_mut(task)
-            .map(|p| p.is_master)
-            .unwrap_or(task.is_master);
+        // W18 — EXACT identity: see `find_task_exact_mut`. It matches
+        // `is_master`, so the credited entry's role IS `task.is_master` and the
+        // metric label below can use it directly.
+        let is_master = task.is_master;
         if let Some(p) = self.find_task_exact_mut(task) {
             p.migrated_records += records;
             p.bytes_sent += bytes;
