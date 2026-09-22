@@ -27703,7 +27703,9 @@ mod tests {
             "one report per acked chunk, and the stale key ships nothing: {reports:?}",
         );
         assert!(
-            reports.iter().all(|&(records, bytes)| records == 1 && bytes > 0),
+            reports
+                .iter()
+                .all(|&(records, bytes)| records == 1 && bytes > 0),
             "each chunk must report the one record it folded and the bytes it \
              serialised: {reports:?}",
         );
@@ -28251,8 +28253,18 @@ mod tests {
             to_node: NodeId(2),
             is_master: true,
         };
-        stream_shard_baseline(&task, &[&key], &source, &mut stream, 64, 0, None, None, None)
-            .unwrap();
+        stream_shard_baseline(
+            &task,
+            &[&key],
+            &source,
+            &mut stream,
+            64,
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         let batch = receiver.join().unwrap();
         for op in &batch.ops {
@@ -43275,8 +43287,18 @@ mod tests {
             to_node: NodeId(2),
             is_master: true,
         };
-        stream_shard_baseline(&task, &[&live_key], &engine, &mut stream, 64, 0, None, None, None)
-            .expect("a Busy NAK must back off and retry the same sub-batch, then succeed");
+        stream_shard_baseline(
+            &task,
+            &[&live_key],
+            &engine,
+            &mut stream,
+            64,
+            0,
+            None,
+            None,
+            None,
+        )
+        .expect("a Busy NAK must back off and retry the same sub-batch, then succeed");
 
         let (first, second) = receiver.join().unwrap();
         assert_eq!(
