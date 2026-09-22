@@ -2305,25 +2305,29 @@ impl MigrationManager {
 
     /// Mark records as migrated for a task identified by (shard, from, to).
     ///
-    /// W18 — called from `stream_shard_baseline` once per ACKED batch chunk.
-    /// It is the migration pipeline's liveness heartbeat in two places at once:
-    /// the per-task `bytes_sent`/`migrated_records` that exclude this task from
-    /// the stranded-task reaper, and (when either is non-zero)
-    /// [`Self::pipeline_advances`], which resets the reaper's idle clock for
-    /// the whole queue. A zero/zero call is not an advance: nothing moved.
+    /// W18 — called from `stream_shard_baseline` and `send_delta_ops` once per
+    /// ACKED sub-batch/chunk. This is PER-TASK liveness: the stranded-task
+    /// reaper restarts the idle clock of the task whose counters moved, and of
+    /// no other.
+    ///
+    /// Deliberately NOT a [`Self::pipeline_advances`] bump. Making shipped
+    /// bytes a global advance would let ONE large stream reset the idle clock
+    /// of every other candidate on the node for as long as it runs — the
+    /// "a queue of corpses shelters behind one live worker" failure the reaper
+    /// is supposed to catch, re-introduced through the counter meant to help.
+    /// The global counter stays what W17 defined it to be: forward STATE
+    /// transitions of the pipeline.
     pub fn record_progress(&mut self, task: &MigrationTask, records: u64, bytes: u64) {
+        // W18 — EXACT identity: see `find_task_exact_mut`. The label below is
+        // read off the same entry that is credited, so the bytes metric and
+        // `/status` cannot disagree with the reaper about which task moved.
         let is_master = self
-            .find_task_mut(task)
+            .find_task_exact_mut(task)
             .map(|p| p.is_master)
-            .unwrap_or(true);
-        let mut found = false;
-        if let Some(p) = self.find_task_mut(task) {
+            .unwrap_or(task.is_master);
+        if let Some(p) = self.find_task_exact_mut(task) {
             p.migrated_records += records;
             p.bytes_sent += bytes;
-            found = true;
-        }
-        if found && (records != 0 || bytes != 0) {
-            self.note_pipeline_advance();
         }
         if let Some(m) = migration_metrics() {
             m.migration_entries_applied_total.inc_by(records);
@@ -2664,10 +2668,36 @@ impl MigrationManager {
         tasks
     }
 
-    /// Find a migration progress entry by full task identity.
+    /// Find a migration progress entry by (shard, from, to).
+    ///
+    /// W18 — this is NOT full task identity: `is_master` is deliberately not
+    /// compared, because most callers hold the only entry for those endpoints
+    /// and a master/replica pair for one (shard, from, to) is rare. Where the
+    /// twin can exist and crediting the wrong one matters, use
+    /// [`Self::find_task_exact_mut`] — the same distinction
+    /// [`Self::mark_failed_exact`] exists for.
     pub fn find_task_mut(&mut self, task: &MigrationTask) -> Option<&mut MigrationProgress> {
         self.active.iter_mut().find(|p| {
             p.shard == task.shard && p.from_node == task.from_node && p.to_node == task.to_node
+        })
+    }
+
+    /// Find a migration progress entry by FULL task identity, `is_master`
+    /// included.
+    ///
+    /// W18 — a master handoff and a replica backfill can share one
+    /// (shard, from, to), and [`Self::find_task_mut`] returns whichever comes
+    /// first. Crediting streamed bytes through it would hand a live replica
+    /// push's progress to an idle master twin: the twin's stranded-task clock
+    /// would restart on work it never did, while the worker that did the work
+    /// kept a stale clock. The reaper keys its dwell map on the full identity
+    /// (shard, from, to, is_master), so the credit must be keyed the same way.
+    pub fn find_task_exact_mut(&mut self, task: &MigrationTask) -> Option<&mut MigrationProgress> {
+        self.active.iter_mut().find(|p| {
+            p.shard == task.shard
+                && p.from_node == task.from_node
+                && p.to_node == task.to_node
+                && p.is_master == task.is_master
         })
     }
 
@@ -2860,15 +2890,14 @@ impl MigrationManager {
     /// `Fenced` ([`Self::mark_fenced_with_origin`]), or completing
     /// ([`Self::mark_complete`]).
     ///
-    /// [`Self::record_progress`] bumps it too, and as of W18 that IS a live
-    /// source: `stream_shard_baseline` reports every acked batch chunk through
-    /// it, so a long single-shard stream now advances the pipeline from the
-    /// inside instead of emitting nothing between `set_snapshot_sequence` and
-    /// its completion handshake. Until W18 it was dead code — no production
-    /// caller at all — which left every live task at
-    /// `bytes_sent == migrated_records == 0`, made
-    /// `task_is_stranded_candidate`'s per-task progress filter exclude nothing,
-    /// and reported `records_transferred: 0` forever on `/status`.
+    /// [`Self::record_progress`] deliberately does NOT bump it (W18): shipped
+    /// bytes are PER-TASK evidence and reset only that task's clock, because a
+    /// global reset would let one large stream shelter every corpse on the node
+    /// for as long as it runs. Until W18 `record_progress` had no production
+    /// caller at all, which left every live task at
+    /// `bytes_sent == migrated_records == 0` and reported
+    /// `records_transferred: 0` forever on `/status`; it is now wired from
+    /// `stream_shard_baseline` and `send_delta_ops`.
     ///
     /// Never resets and never decreases, so a sampler that misses ticks —
     /// the coordinator event loop routinely stalls ten seconds under I/O
@@ -4288,8 +4317,8 @@ mod tests {
 
     /// W17 — the pipeline-liveness counter the stranded-task reaper gates its
     /// dwell clock on. It must count exactly the FORWARD advances of a batch
-    /// (a write fence raised, `Streaming`, `Fenced`, bytes/records moved,
-    /// completion) and nothing else: task registration and task failure are not
+    /// (a write fence raised, `Streaming`, `Fenced`, completion) and nothing
+    /// else — bytes moved are per-task evidence, not a global advance: task registration and task failure are not
     /// evidence that anything is being driven, and `mark_failed` is the
     /// reaper's own call, so counting it would let the reaper reset its own
     /// clock.
@@ -4340,8 +4369,9 @@ mod tests {
         );
         assert_eq!(
             delta!(mgr, mgr.record_progress(&task, 3, 128)),
-            1,
-            "moved records/bytes are an advance",
+            0,
+            "W18 — moved bytes are PER-TASK evidence, never a global advance: \
+             one large stream must not reset every other candidate's clock",
         );
         assert_eq!(
             delta!(mgr, mgr.record_progress(&task, 0, 0)),
@@ -4415,6 +4445,55 @@ mod tests {
             delta!(mgr, mgr.retry_failed(&doomed)),
             0,
             "a re-drive is registration, not progress",
+        );
+    }
+
+    /// W18 (P1-2) — streamed bytes must be credited to the EXACT task that
+    /// shipped them, `is_master` included.
+    ///
+    /// A master handoff and a replica backfill can share one
+    /// (shard, from, to), and `find_task_mut` returns whichever is first in the
+    /// active list. Crediting through it hands a live replica push's bytes to
+    /// the idle master twin, which is the worst possible direction: the
+    /// stranded-task reaper keys its dwell map on the full identity, so the
+    /// corpse's clock restarts on work it never did while the worker that did
+    /// the work keeps a stale one. The bytes metric and `/status` would also
+    /// label the traffic with the wrong role.
+    #[test]
+    fn record_progress_credits_the_exact_twin_not_the_first_match() {
+        let self_id = NodeId(1);
+        let master = MigrationTask {
+            shard: 12,
+            from_node: self_id,
+            to_node: NodeId(2),
+            is_master: true,
+        };
+        let replica = MigrationTask {
+            shard: 12,
+            from_node: self_id,
+            to_node: NodeId(2),
+            is_master: false,
+        };
+        let mut mgr = MigrationManager::new();
+        mgr.start_outbound(
+            &[master.clone(), replica.clone()],
+            self_id,
+            &std::collections::HashSet::new(),
+        );
+        mgr.record_progress(&replica, 7, 4096);
+
+        let credited: Vec<(bool, u64, u64)> = mgr
+            .active_migrations()
+            .iter()
+            .map(|p| (p.is_master, p.migrated_records, p.bytes_sent))
+            .collect();
+        assert!(
+            credited.contains(&(false, 7, 4096)),
+            "the replica push must be credited its own bytes: {credited:?}",
+        );
+        assert!(
+            credited.contains(&(true, 0, 0)),
+            "the master twin shipped nothing and must stay at zero: {credited:?}",
         );
     }
 

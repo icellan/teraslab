@@ -2748,84 +2748,87 @@ fn late_keys_needing_stream(
         .collect()
 }
 
-/// True when a migration task has made zero progress in a state it should
-/// have left almost immediately — i.e. it is a candidate for the event-loop
-/// reaper once it has ALSO sat there past [`STRANDED_TASK_REAP_AFTER`] with
-/// the whole migration pipeline idle ([`stranded_tasks_due_for_reap`], which
-/// owns the second half of the decision).
-///
-/// Candidacy is per task and rests on exactly two facts about THAT task: it is
-/// in a non-terminal state, and it has moved nothing.
+/// True when a migration task is sitting in a state it should have left almost
+/// immediately — i.e. it is a candidate for the event-loop reaper once it has
+/// ALSO sat there past [`STRANDED_TASK_REAP_AFTER`] with nothing advancing
+/// ([`stranded_tasks_due_for_reap`], which owns the second half of the
+/// decision and the per-task progress clock).
 ///
 /// * `Fenced` is a brief per-task cutover state entered immediately before the
-///   completion handshake, so a live task never dwells there. The worker
-///   aborted on the epoch fence without retiring what it carried.
-/// * `Preparing` doubles as the ENQUEUED state: an EMPTY shard's handoff moves
-///   no bytes and no records by definition, and a large drain queues thousands
-///   of tasks behind a bounded worker pool.
-/// * `Streaming` is entered by Phase 1 stamping the snapshot sequence, BEFORE
-///   the first byte goes out, so a worker that dies on a superseded epoch
-///   leaves its task there indefinitely.
+///   completion handshake, so a live task never dwells there at a standstill:
+///   the worker aborted on the epoch fence without retiring what it carried.
+/// * `Preparing` needs the extra `queue_is_being_served` guard, because it is
+///   also the ENQUEUED state: an EMPTY shard's handoff moves no bytes and no
+///   records by definition, and a large drain queues thousands of tasks behind
+///   a bounded worker pool, so a healthy task can dwell well past the timeout
+///   waiting for a slot.
 ///
 /// The only other reaper is the next topology activation, which never comes
 /// once the cluster settles, so such a task pins `active_migrations` above
 /// zero forever and every convergence gate that waits on "no active
-/// migrations" waits forever with it. Observed three ways: one leftover in
-/// `Fenced` (shard 76, empty fenced-shard set) pinning it at 1; eight in
+/// migrations" waits forever with it. Observed both ways: one leftover in
+/// `Fenced` (shard 76, empty fenced-shard set) pinning it at 1, and eight in
 /// `Preparing` (shards 11/323/324/344/878/887/895/3270) pinning it at 8, with
-/// masters/handoffs/inbound converged at 4096/4096, 0, 0; and scenario 09's
-/// 1152 on node1 (1128 `Preparing`, 24 `Streaming`).
+/// masters/handoffs/inbound converged at 4096/4096, 0, 0.
 ///
-/// # W18 — what this function does NOT decide
+/// # W18 — why `Streaming` is NOT here, and what the `Preparing` guard is worth
 ///
-/// It used to take a `queue_is_being_served` flag — "some task is in
-/// `Streaming`" — and spare every `Preparing` task whenever it was set, on the
-/// premise that a streaming task proves the pool is draining the queue. That
-/// premise is false, and CI runs 33129086895 (default) and 33129095516 (armed)
-/// are the proof: on every affected node EVERY task was zero-progress in BOTH
-/// states, the `Streaming` minority included. They were orphans of a superseded
-/// topology version — node2 reported `active_count=0` and no inbound entry for
-/// any of the 1152 tasks node1 was holding open — so they proved nothing about
-/// a pool and nothing would ever complete them. The flag excluded the 1128
-/// `Preparing` tasks, the `_ => false` arm excluded the 24 that raised it, the
-/// candidate set was EMPTY, and `teraslab_migration_stranded_reaped_total`,
-/// `teraslab_migration_stranded_held_off` and the reaper's log were all silent
-/// while scenario 09 failed its 120 s gate.
+/// W18 first widened this to `Streaming` and deleted the
+/// `queue_is_being_served` guard, on the reading that scenario 09's 1152 tasks
+/// (1128 `Preparing`, 24 `Streaming`, every one at `bytes_sent == 0`) were
+/// orphans of a superseded topology version sheltering each other. The
+/// archived artifacts of CI runs 33129086895 / 33129095516 say that reading
+/// was wrong, and the server logs are decisive:
 ///
-/// A state count is not evidence of liveness. The two things that are, and
-/// that this reaper now runs on, are:
+/// * `ts09-node1.log` 00:41:52.988 starts `migrating data shards {shards:
+///   1152, records: 2137, connections: 8}` — the status dump's 1152 tasks are
+///   that batch — and no `batch migration finished` line for it ever appears
+///   before the log ends 58 s later. Batches earlier in the same run took
+///   54.7 s and 55.2 s.
+/// * the target was saturated, not absent: `redo backpressure gate timed out
+///   waiting for capacity` x16, redo above high-water. That is why the 24
+///   `Streaming` workers had not been acked yet and why the target held no
+///   inbound entry — absence of an inbound entry is what a not-yet-delivered
+///   batch looks like, not proof the sender is dead.
+/// * node1 still held 16 live delta-reader holds at the last checkpoint line,
+///   which only `Streaming`/`Fenced` tasks with a current attempt stamp have.
 ///
-/// 1. this per-task filter, made real by W18 wiring
-///    [`crate::cluster::migration::MigrationManager::record_progress`] into
-///    [`stream_shard_baseline`] — a worker that has put acked bytes on the
-///    wire is excluded here even if everything around it has gone quiet. Before
-///    W18 that method had NO production caller, so the filter excluded nothing
-///    and `bytes_sent`/`migrated_records` were zero on every live task (which
-///    is also why all 4877 tasks destroyed in CI run 32668957355 qualified);
-/// 2. the pipeline-advance idle clock in [`stranded_tasks_due_for_reap`],
-///    which answers "is this queue being served?" with observed forward motion
-///    over the last [`STRANDED_TASK_REAP_AFTER`] instead of a state count. A
-///    live drain — scenario 09 had node3 mid-drain with 2904 tasks (1680
-///    `Preparing`, 1224 `Streaming`), all at `total_records == 0` — completes
-///    handshakes, raises fences and promotes queued tasks continuously, so its
-///    clock never runs out. A queue of corpses emits nothing.
+/// So `active_migrations > 0` at the gate meant SLOW, not STRANDED, and the
+/// guard was correctly sparing 1128 queued tasks behind live workers. Widening
+/// would have destroyed a live batch — CI run 32668957355's 4877-task incident
+/// through a new door.
 ///
-/// Retiring a zero-progress task is recoverable either way: it is not a data
-/// operation, and the next reactivation re-plans the shard if it is still
-/// needed.
+/// `Streaming` is additionally unreapable BY CONSTRUCTION on this deadline:
+/// it is entered before the first byte and left only after an acked exchange,
+/// while `migration_stream_timeout` is floored at
+/// [`MIGRATION_TCP_TIMEOUT_FLOOR`] (60 s) PER READ SYSCALL, and
+/// `exchange_frame_with_busy_retry` retries on top of that. A 45 s reap
+/// deadline is shorter than one sanctioned read, so a live worker would be
+/// reapable with no adversary and no slow host — and because `rollback_shard`
+/// does not bump `ShardTable::version`, the reaped worker's own epoch fence
+/// would not trip, it would complete its handshake, and the target would
+/// commit mastership while the source rolled back to itself. Pinned by
+/// `a_socket_blocking_state_is_never_reapable_below_the_io_floor`.
+///
+/// What W18 keeps is the part that was simply missing: `record_progress` had
+/// NO production caller (`/status` reported `records_transferred: 0` forever),
+/// so no task carried progress at all. It is now reported from
+/// [`stream_shard_baseline`] and [`send_delta_ops`] once per acked chunk, and
+/// [`stranded_tasks_due_for_reap`] restarts the idle clock of the task whose
+/// counters MOVED. Note what that is not: it is not a cumulative
+/// "has ever shipped a byte" exclusion, which would permanently immunise every
+/// data-carrying task and retire this reaper's own founding case.
+///
 fn task_is_stranded_candidate(
     state: &crate::cluster::migration::MigrationState,
-    bytes_sent: u64,
-    migrated_records: u64,
+    queue_is_being_served: bool,
 ) -> bool {
     use crate::cluster::migration::MigrationState;
-    if bytes_sent != 0 || migrated_records != 0 {
-        return false;
+    match *state {
+        MigrationState::Fenced => true,
+        MigrationState::Preparing => !queue_is_being_served,
+        _ => false,
     }
-    matches!(
-        *state,
-        MigrationState::Preparing | MigrationState::Streaming | MigrationState::Fenced
-    )
 }
 
 /// W17 — how long a stranded-task candidate has been sitting, tracked on two
@@ -2837,10 +2840,17 @@ struct StrandedDwell {
     /// it measures the shard's total exposure — for a `Fenced` master handoff
     /// that is how long client writes have been rejected.
     first_seen: std::time::Instant,
-    /// When its idle clock last restarted, i.e. the last pass at which the
-    /// migration pipeline had advanced. This is what the reap deadline runs
-    /// against.
+    /// When its idle clock last restarted: the last pass at which EITHER the
+    /// migration pipeline advanced OR this task's own progress moved. This is
+    /// what the reap deadline runs against.
     idle_since: std::time::Instant,
+    /// W18 — `(bytes_sent, migrated_records)` as of the pass that last touched
+    /// `idle_since`. Compared, not tested against zero: cumulative progress
+    /// says a worker was alive at SOME point, a change since the previous pass
+    /// says it is alive NOW. See
+    /// `stranded_reap_clock_follows_progress_deltas_not_cumulative_bytes` for
+    /// why the cumulative reading would retire the reaper's own founding case.
+    last_progress: (u64, u64),
 }
 
 /// W17 — the outcome of one stranded-task dwell pass.
@@ -2888,9 +2898,22 @@ struct StrandedReapPass {
 ///   index pass, and a batched completion handshake.
 ///
 /// An EMPTY shard's handoff moves no bytes and no records by definition, so
-/// the per-task zero-progress filter excludes nothing in either case — not
-/// even now that W18 has wired `record_progress` (there is nothing to report).
-/// The idle clock is the whole of the protection for these two windows.
+/// W18's per-task progress clock does nothing for either window — there is
+/// nothing to report — and the pipeline-advance clock is their whole
+/// protection.
+///
+/// W18b — and it does not cover everything. There are exactly four
+/// [`crate::cluster::migration::MigrationManager::pipeline_advances`] sites
+/// (`fence_shard`, `mark_fenced_with_origin`, `set_snapshot_sequence`,
+/// `mark_complete`), and NEITHER `start_outbound` nor `retry_failed` is among
+/// them — deliberately, since registration must not
+/// read as progress. So the window from task registration through shard
+/// enumeration to a pool slot emits nothing at all, and a `Preparing` task
+/// inside it is protected only by `queue_is_being_served` (some sibling
+/// reached `Streaming`) plus the 45 s dwell. On an enumeration slow enough to
+/// cross that — the 4877-task incident's own recorded shape, a 490-730 shard
+/// batch taking 54.7-74.0 s — nothing here saves it. That gap is NOT closed;
+/// it is stated so the next reader does not assume the idle clock covers it.
 ///
 /// In CI run 32668957355 the host ran ~3x slower than every comparison run (a
 /// ~490-730-shard batch took 54.7-74.0 s against 15.3-30.5 s), that duration
@@ -2965,16 +2988,35 @@ fn stranded_tasks_due_for_reap(
     let mut pass = StrandedReapPass::default();
     let mut live: std::collections::HashSet<(u16, NodeId, NodeId, bool)> =
         std::collections::HashSet::new();
+    // Any task actively streaming proves the worker pool is draining the
+    // queue, which makes a `Preparing` dwell normal backlog rather than a
+    // stranded task.
+    let queue_is_being_served = active.iter().any(|p| {
+        matches!(
+            p.state,
+            crate::cluster::migration::MigrationState::Streaming
+        )
+    });
     for p in active {
-        if !task_is_stranded_candidate(&p.state, p.bytes_sent, p.migrated_records) {
+        if !task_is_stranded_candidate(&p.state, queue_is_being_served) {
             continue;
         }
         let key = (p.shard, p.from_node, p.to_node, p.is_master);
         live.insert(key);
-        let dwell = *fenced_since.entry(key).or_insert(StrandedDwell {
+        let progress = (p.bytes_sent, p.migrated_records);
+        let dwell = fenced_since.entry(key).or_insert(StrandedDwell {
             first_seen: now,
             idle_since: now,
+            last_progress: progress,
         });
+        // W18 — this task shipped something since the previous pass, so its own
+        // worker is alive whatever the rest of the pipeline is doing. Restarts
+        // the idle clock only; `first_seen` still measures total exposure.
+        if dwell.last_progress != progress {
+            dwell.last_progress = progress;
+            dwell.idle_since = now;
+        }
+        let dwell = *dwell;
         if now.duration_since(dwell.idle_since) >= reap_after {
             pass.due.push((
                 MigrationTask {
@@ -15000,6 +15042,9 @@ fn run_migration_batch_with_origin(
                                         Some(&|| {
                                             migration_epoch_current(shard_table, topology_epoch)
                                         }),
+                                        Some(&|records, bytes| {
+                                            migration.lock().record_progress(task, records, bytes)
+                                        }),
                                     )
                                 {
                                     tracing::warn!(
@@ -18571,19 +18616,26 @@ fn exchange_frame_with_busy_retry(
 /// `still_current` is the migration-epoch fence handed to the per-sub-batch
 /// Busy retry loop — see [`exchange_frame_with_busy_retry`].
 #[allow(clippy::too_many_arguments)]
-/// W18 — `progress` is the LIVENESS SINK. It is invoked once per acked batch
-/// chunk with `(records, bytes)` actually put on the wire and accepted, and
-/// production passes a closure that forwards them to
-/// [`crate::cluster::migration::MigrationManager::record_progress`].
+/// W18 — `progress` is the PER-TASK LIVENESS SINK. It is invoked once per
+/// acked batch chunk with `(records, bytes)` actually put on the wire and
+/// accepted, and production passes a closure forwarding them to
+/// [`crate::cluster::migration::MigrationManager::record_progress`]
+/// ([`send_delta_ops`] reports the delta phase the same way).
 ///
-/// Before W18 that method had no production caller: this function returned
-/// nothing a caller fed back, so `bytes_sent` and `migrated_records` stayed at
-/// zero on every live task for the whole run. Two mechanisms depended on them
-/// and were silently inert — the stranded-task reaper's per-task zero-progress
-/// filter (see [`task_is_stranded_candidate`]) and, through
-/// [`crate::cluster::migration::MigrationManager::pipeline_advances`], the
-/// reaper's idle clock, which had no evidence at all that a long single-shard
-/// stream was alive. A streaming worker now reports itself on both.
+/// Before W18 that method had no production caller — this function returned
+/// nothing a caller fed back — so `bytes_sent` and `migrated_records` stayed
+/// at zero on every live task for the whole run and `/status` reported
+/// `records_transferred: 0` forever. What consumes it now is the stranded-task
+/// reaper's PER-TASK idle clock: a task whose counters moved since the last
+/// pass has a worker alive behind it and its clock restarts
+/// ([`stranded_tasks_due_for_reap`]). It is deliberately not fed into
+/// [`crate::cluster::migration::MigrationManager::pipeline_advances`], because
+/// a global reset would let one large stream shelter every corpse on the node
+/// for as long as it runs.
+///
+/// A chunk is reported only after ALL of its sub-batches are acked, so a chunk
+/// that fails part-way reports nothing — the conservative direction (it leaves
+/// the task looking idle rather than crediting work the target may not hold).
 ///
 /// Passing `None` means "this stream is not tracked by a migration task", and
 /// is correct only for a caller with no manager entry to credit.
@@ -20205,6 +20257,11 @@ fn shard_membership_changed_in_window(
 ///
 /// `still_current` is the migration-epoch fence handed to the per-sub-batch
 /// Busy retry loop — see [`exchange_frame_with_busy_retry`].
+/// W18 — `progress` is the same LIVENESS SINK [`stream_shard_baseline`] takes,
+/// invoked once per acked sub-batch with `(records, bytes)` accepted by the
+/// target. Phase 3 moves real bytes with the task sitting in `Fenced` — a
+/// candidate state for the stranded-task reaper — so a delta replay that
+/// reported nothing would look identical to a task whose worker is gone.
 fn send_delta_ops(
     stream: &mut TcpStream,
     shard: u16,
@@ -20213,6 +20270,7 @@ fn send_delta_ops(
     source_node_id: u64,
     auth_secret: Option<&[u8]>,
     still_current: Option<&dyn Fn() -> bool>,
+    progress: Option<&dyn Fn(u64, u64)>,
 ) -> std::result::Result<(), String> {
     use crate::replication::protocol::{ReplicaAck, ReplicaBatch};
 
@@ -20232,11 +20290,14 @@ fn send_delta_ops(
     // sub-batches sequentially on this stream, acking each. A delta set
     // that already fits passes through as a single sub-batch.
     for sub in batch.split_for_wire(crate::replication::protocol::REPLICA_SEND_BUDGET) {
+        let sub_records = sub.ops.len() as u64;
+        let payload = sub.serialize();
+        let sub_bytes = payload.len() as u64;
         let request = RequestFrame {
             request_id: shard as u64,
             op_code: OP_REPLICA_BATCH,
             flags: FLAG_MIGRATION_BATCH,
-            payload: sub.serialize().into(),
+            payload: payload.into(),
         };
 
         // Scenario 11: a `Busy` NAK (chunk-staging/redo backpressure) is
@@ -20320,6 +20381,12 @@ fn send_delta_ops(
                     return Err(format!("failed to parse delta ack: {e}"));
                 }
             }
+        }
+        // This sub-batch is acked, so it is real progress for the task.
+        if let Some(report) = progress
+            && (sub_records != 0 || sub_bytes != 0)
+        {
+            report(sub_records, sub_bytes);
         }
     }
 
@@ -41158,76 +41225,66 @@ mod tests {
     /// reaper only matched `Fenced`, so nothing retired them and every gate
     /// waiting on "no active migrations" waited forever.
     #[test]
-    fn stranded_candidate_covers_both_transient_states_with_no_progress() {
+    fn stranded_candidate_covers_both_transient_states() {
         use crate::cluster::migration::MigrationState;
         for state in [MigrationState::Preparing, MigrationState::Fenced] {
             assert!(
-                task_is_stranded_candidate(&state, 0, 0),
-                "{state:?} with zero progress must be reapable",
+                task_is_stranded_candidate(&state, false),
+                "{state:?} must be reapable while nothing is streaming",
             );
         }
     }
 
-    /// W18 — `Streaming` is a candidate state too, and the state of the REST
-    /// of the queue has no say in it.
+    /// The guard that keeps the `Preparing` reap from eating a live drain.
     ///
-    /// The pre-W18 predicate took a `queue_is_being_served` flag, computed as
-    /// "some task is in `Streaming`", and used it to spare every `Preparing`
-    /// task. CI runs 33129086895 / 33129095516 showed that flag is empty of
-    /// content: the `Streaming` tasks were themselves zero-progress orphans of
-    /// a superseded topology version, so the flag said "served" about a queue
-    /// of corpses and excluded all 1128 `Preparing` tasks with it — while the
-    /// `_ => false` arm excluded the 24 corpses that raised it. Liveness now
-    /// comes from the two places that carry it: this per-task progress filter,
-    /// and the pipeline-advance idle clock in [`stranded_tasks_due_for_reap`].
+    /// An EMPTY shard's handoff moves no bytes and no records by definition,
+    /// and `Preparing` doubles as the enqueued state, so a healthy task can sit
+    /// there past the timeout waiting for a worker slot.
+    ///
+    /// W18b — this guard was briefly removed on the theory that a `Streaming`
+    /// task proves nothing, then restored when the CI artifacts it was removed
+    /// over turned out to show the opposite: in runs 33129086895 and
+    /// 33129095516 the streaming tasks belonged to a batch that was still
+    /// running when the log ended, and the flag was correctly sparing 1128
+    /// queued tasks behind live workers. It is a conservative proxy, and it
+    /// errs toward keeping work alive — which is the only direction that is
+    /// cheap to be wrong in. See
+    /// `stranded_reap_spares_an_in_flight_batch_whose_target_is_saturated`.
+    ///
+    /// `Fenced` is unaffected: it is entered per task immediately before the
+    /// completion handshake, so a live task never dwells there regardless of
+    /// what the rest of the queue is doing.
     #[test]
-    fn stranded_candidate_covers_streaming_and_ignores_the_rest_of_the_queue() {
+    fn stranded_candidate_spares_queued_preparing_while_the_pool_is_streaming() {
         use crate::cluster::migration::MigrationState;
         assert!(
-            task_is_stranded_candidate(&MigrationState::Streaming, 0, 0),
-            "a zero-progress Streaming task carries no liveness — it is a candidate",
+            !task_is_stranded_candidate(&MigrationState::Preparing, true),
+            "a queued Preparing task must be spared while other tasks stream",
         );
         assert!(
-            task_is_stranded_candidate(&MigrationState::Preparing, 0, 0),
-            "a Preparing task's candidacy must not turn on another task's state",
+            task_is_stranded_candidate(&MigrationState::Fenced, true),
+            "Fenced is a per-task cutover state — a live queue does not excuse a stall",
         );
     }
 
-    /// A task that has moved data has a live worker behind it — reaping it
-    /// would abort a real in-flight migration.
-    ///
-    /// W18 — no longer inert: `stream_shard_baseline` now reports every acked
-    /// chunk to `MigrationManager::record_progress`, so a streaming worker's
-    /// `bytes_sent` and `migrated_records` are real. This is the per-task half
-    /// of what makes `Streaming` safe to consider at all.
+    /// `Streaming` and the terminal states are never candidates: the first
+    /// blocks on the wire for longer than the reap deadline (see
+    /// `a_socket_blocking_state_is_never_reapable_below_the_io_floor`), and the
+    /// others are already retired.
     #[test]
-    fn stranded_candidate_excludes_tasks_that_made_progress() {
+    fn stranded_candidate_excludes_streaming_and_terminal_states() {
         use crate::cluster::migration::MigrationState;
         for state in [
-            MigrationState::Preparing,
             MigrationState::Streaming,
-            MigrationState::Fenced,
+            MigrationState::Complete,
+            MigrationState::Failed,
         ] {
-            assert!(
-                !task_is_stranded_candidate(&state, 1, 0),
-                "{state:?} that sent bytes must not be reaped",
-            );
-            assert!(
-                !task_is_stranded_candidate(&state, 0, 1),
-                "{state:?} that migrated records must not be reaped",
-            );
-        }
-    }
-
-    /// Terminal states are already retired and must not be re-reaped.
-    #[test]
-    fn stranded_candidate_excludes_terminal_states() {
-        use crate::cluster::migration::MigrationState;
-        for state in [MigrationState::Complete, MigrationState::Failed] {
-            assert!(
-                !task_is_stranded_candidate(&state, 0, 0),
-                "{state:?} must never be reaped as stranded",
-            );
+            for served in [false, true] {
+                assert!(
+                    !task_is_stranded_candidate(&state, served),
+                    "{state:?} must never be reaped as stranded (served={served})",
+                );
+            }
         }
     }
 
@@ -41575,33 +41632,40 @@ mod tests {
         }
     }
 
-    /// W18 (RED -> GREEN) — a queue of CORPSES must not read as a queue being
-    /// SERVED.
+    /// W18b (RED -> GREEN) — an IN-FLIGHT batch whose target is saturated must
+    /// not be reaped, and zero progress is not evidence that it is dead.
     ///
-    /// CI runs 33129086895 (default) and 33129095516 (armed), both at 52a734b,
-    /// scenario 09 (rolling restart) failed with `migrations still active after
-    /// 120s`. The archived `node1_migration_status.json` held 1128 tasks in
-    /// `Preparing` and 24 in `Streaming` (armed: 369/86 on node1, 253/46 on
-    /// node2) — and EVERY one of them, in BOTH states, at `bytes_sent == 0`,
-    /// `migrated_records == 0`, `total_records == 0`. The `Streaming` tasks
-    /// were themselves stranded: they were orphans of a superseded topology
-    /// version whose target (node2) reported `active_count=0` and no inbound
-    /// entry for any of them, so nothing would ever complete them. The rest of
-    /// the topology had converged (`masters=4096/4096, handoffs=0, inbound=0`).
+    /// This is the shape W18 originally misread as a "queue of corpses". The
+    /// archived artifacts of CI run 33129086895 say otherwise, and the server
+    /// logs are decisive:
     ///
-    /// The pre-W18 candidate filter emptied the set from both ends: the
-    /// `Streaming` corpses made `queue_is_being_served` true, which excluded
-    /// every `Preparing` task, and `Streaming` itself fell through to
-    /// `_ => false`. `teraslab_migration_stranded_reaped_total` and
-    /// `teraslab_migration_stranded_held_off` were 0 on every node and the
-    /// server logs contain no strand/reap line at all — the reaper never had a
-    /// candidate to consider.
+    /// * `ts09-node1.log` 00:41:52.988 — `cluster: migrating data shards
+    ///   {shards: 1152, records: 2137, addr: 172.39.0.12:3300, connections: 8}`.
+    ///   The status dump's 1152 active tasks are THAT batch, and no matching
+    ///   `batch migration finished` line ever appears: the log runs to
+    ///   00:42:51, so the batch was 58 s into its life and still running when
+    ///   the harness sampled it. Batches earlier in the same run took 54.7 s
+    ///   and 55.2 s, so that is not even anomalous.
+    /// * the target (`ts09-node2.log`, same window) was saturated — `redo
+    ///   backpressure gate timed out waiting for capacity; proceeding (drain
+    ///   may be stuck)` x16, redo above high-water, 846 orphan-cleanup passes —
+    ///   which is why the 24 `Streaming` workers had not landed an ack yet, and
+    ///   why the target held no inbound entry to "prove" they existed.
+    /// * node1 was still holding 16 live delta-reader holds at the last
+    ///   checkpoint line (`delta_reader_holders: 16`), which only `Streaming`
+    ///   and `Fenced` tasks with a current attempt stamp can hold.
     ///
-    /// `Streaming` carries no liveness on its own (see
-    /// [`task_is_stranded_candidate`]); the pipeline-advance clock is what
-    /// separates a served queue from a frozen one, and here it is frozen.
+    /// The armed run says the same: both nodes had a 2129-shard batch in flight
+    /// that had already resolved ~1700 of its tasks when the log ended.
+    /// `active_migrations > 0` at the gate means SLOW, not STRANDED.
+    ///
+    /// So zero progress on a `Streaming` task is the NORMAL state of a worker
+    /// that has not yet been acked, the pipeline can legitimately emit nothing
+    /// for longer than [`STRANDED_TASK_REAP_AFTER`], and reaping here would
+    /// destroy 1152 live tasks — the CI run 32668957355 incident (4877
+    /// destroyed) through a new door.
     #[test]
-    fn stranded_reap_fires_on_a_frozen_queue_whose_streaming_tasks_are_corpses() {
+    fn stranded_reap_spares_an_in_flight_batch_whose_target_is_saturated() {
         let self_id = NodeId(1);
         let no_keys = std::collections::HashSet::new();
         let mut mgr = MigrationManager::new();
@@ -41614,9 +41678,8 @@ mod tests {
             })
             .collect();
         mgr.start_outbound(&tasks, self_id, &no_keys);
-        // The CI minority: Phase 1 stamped the snapshot sequence (-> Streaming)
-        // and the worker then died on the superseded epoch without sending a
-        // byte. Same shape as the 24-of-1152 on node1.
+        // The pool's workers have taken their first tasks through Phase 1 and
+        // are now blocked on a target that is NAKing Busy / not acking.
         for task in &tasks[..3] {
             mgr.set_snapshot_sequence(task, 7);
         }
@@ -41624,15 +41687,8 @@ mod tests {
             mgr.active_migrations()
                 .iter()
                 .all(|p| p.bytes_sent == 0 && p.migrated_records == 0),
-            "the CI shape is zero-progress in BOTH states",
-        );
-        assert_eq!(
-            mgr.active_migrations()
-                .iter()
-                .filter(|p| p.state == crate::cluster::migration::MigrationState::Streaming)
-                .count(),
-            3,
-            "a minority must be in Streaming — that is what emptied the set",
+            "a worker awaiting its first ack has shipped nothing — that is the \
+             normal state, not evidence of death",
         );
 
         let mut dwell = std::collections::HashMap::new();
@@ -41642,110 +41698,93 @@ mod tests {
             reap_pass(&mgr, &mut last_advances, &mut dwell, t0)
                 .due
                 .is_empty(),
-            "nothing has dwelt yet on the first pass",
         );
-        // Nothing advances: no handshake lands, no fence is raised, no task
-        // completes. That is the whole of the evidence, and it is decisive.
-        let pass = reap_pass(
-            &mgr,
-            &mut last_advances,
-            &mut dwell,
-            t0 + STRANDED_TASK_REAP_AFTER,
-        );
-        assert_eq!(
-            reaped_shards(&pass),
-            (0..24u16).collect::<Vec<u16>>(),
-            "a frozen queue must be reaped whole — leaving the Streaming \
-             corpses behind pins active_migrations above zero forever",
-        );
-    }
-
-    /// W18 safety — the live drain must still be untouchable.
-    ///
-    /// Scenario 09 had node3 mid-drain with 2904 genuinely-live tasks (1680
-    /// `Preparing`, 1224 `Streaming`), every one at `total_records == 0`,
-    /// queued behind a bounded worker pool. A previous wave destroyed 4877
-    /// in-flight tasks by reaping on dwell alone. Here the pipeline is visibly
-    /// advancing — handshakes land and queued tasks enter `Streaming` — so the
-    /// idle clock never runs out and NOTHING may be reaped, in either state,
-    /// however long the wall clock runs.
-    #[test]
-    fn stranded_reap_spares_a_2904_task_drain_while_the_pipeline_advances() {
-        let self_id = NodeId(1);
-        let no_keys = std::collections::HashSet::new();
-        let mut mgr = MigrationManager::new();
-        let tasks: Vec<MigrationTask> = (0..2904u16)
-            .map(|shard| MigrationTask {
-                shard,
-                from_node: self_id,
-                to_node: NodeId(2),
-                is_master: true,
-            })
-            .collect();
-        mgr.start_outbound(&tasks, self_id, &no_keys);
-        for task in &tasks[..1224] {
-            mgr.set_snapshot_sequence(task, 7);
-        }
-
-        let mut dwell = std::collections::HashMap::new();
-        let mut last_advances = 0u64;
-        let t0 = std::time::Instant::now();
-        assert!(
-            reap_pass(&mgr, &mut last_advances, &mut dwell, t0)
-                .due
-                .is_empty(),
-        );
-        // Four passes at 40 s apart — each one well past the 45 s deadline on
-        // wall clock since the drain began — with one handshake landing and one
-        // queued task promoted between each.
-        for round in 0..4usize {
-            mgr.mark_complete(&tasks[round]);
-            mgr.set_snapshot_sequence(&tasks[1224 + round], 9);
-            let pass = reap_pass(
-                &mgr,
-                &mut last_advances,
-                &mut dwell,
-                t0 + Duration::from_secs(40 * (round as u64 + 1)),
-            );
+        // Far past the deadline with nothing advancing, because every worker is
+        // inside one blocking exchange.
+        for elapsed in [
+            STRANDED_TASK_REAP_AFTER,
+            STRANDED_TASK_REAP_AFTER * 2,
+            STRANDED_TASK_REAP_AFTER * 4,
+        ] {
+            let pass = reap_pass(&mgr, &mut last_advances, &mut dwell, t0 + elapsed);
             assert!(
                 pass.due.is_empty(),
-                "round {round}: reaped {} task(s) out of a live drain: {:?}",
+                "reaped {} task(s) of a live in-flight batch after {elapsed:?}: {:?}",
                 pass.due.len(),
                 &pass.due[..pass.due.len().min(4)],
             );
         }
     }
 
-    /// W18 — the per-task zero-progress filter, restored to load-bearing by
-    /// wiring `record_progress` into the baseline stream.
+    /// W18b — the reap deadline is SHORTER than one sanctioned socket read, so
+    /// no state a worker can block in may be reapable on it.
     ///
-    /// Before W18 `record_progress` had no production caller, so `bytes_sent`
-    /// and `migrated_records` were zero on every live task and this filter
-    /// excluded nothing. With the sink wired, a worker that has put bytes on
-    /// the wire is evidence of itself: it is spared even when the rest of the
-    /// pipeline has gone quiet around it, which is the guard that makes
-    /// `Streaming` safe to consider at all.
+    /// `STRANDED_TASK_REAP_AFTER` is 45 s. `migration_stream_timeout` is
+    /// `.max(MIGRATION_TCP_TIMEOUT_FLOOR)`, never below 60 s, and
+    /// `set_read_timeout` applies it PER READ SYSCALL — on top of which
+    /// `exchange_frame_with_busy_retry` retries a Busy NAK and the completion
+    /// handshake budgets `MAX_RETRIES x IO_TIMEOUT`. `Streaming` is entered
+    /// before the first byte and left only after an acked exchange, so a live
+    /// worker is reapable there BY CONSTRUCTION — no adversary, no slow host.
+    ///
+    /// This test is the tripwire for both constants and for the candidate set.
+    /// If a later change makes a socket-blocking state reapable, it must first
+    /// raise the deadline above the floor — and this fails until it does.
     #[test]
-    fn stranded_reap_spares_a_streaming_task_that_is_moving_bytes() {
+    fn a_socket_blocking_state_is_never_reapable_below_the_io_floor() {
+        use crate::cluster::migration::MigrationState;
+        let deadline_covers_one_read = STRANDED_TASK_REAP_AFTER >= MIGRATION_TCP_TIMEOUT_FLOOR;
+        assert!(
+            !deadline_covers_one_read,
+            "the deadline now covers a sanctioned read; re-derive this test \
+             rather than deleting it",
+        );
+        for served in [false, true] {
+            assert!(
+                !task_is_stranded_candidate(&MigrationState::Streaming, served),
+                "Streaming blocks on the wire for up to {:?} per read while the \
+                 reaper fires at {:?} — it must not be a candidate (served={served})",
+                MIGRATION_TCP_TIMEOUT_FLOOR,
+                STRANDED_TASK_REAP_AFTER,
+            );
+        }
+    }
+
+    /// W18b — the per-task clock follows RECENT progress, not cumulative bytes.
+    ///
+    /// Wiring `record_progress` made `bytes_sent`/`migrated_records` real for
+    /// the first time. Excluding every task that has ever shipped a byte would
+    /// have turned the filter into a permanent exemption with no timeout: the
+    /// canonical strand this reaper exists for — a worker aborting on the epoch
+    /// fence after Phase 1, its task left `Fenced` with the shard write-fenced —
+    /// carries bytes on any non-empty shard, so it could never be reaped again.
+    /// The reaper would have gained nothing and lost its original case.
+    ///
+    /// So progress resets that task's idle clock when it MOVES, and a task that
+    /// shipped bytes and then went silent is reaped on schedule.
+    #[test]
+    fn stranded_reap_clock_follows_progress_deltas_not_cumulative_bytes() {
         let self_id = NodeId(1);
         let no_keys = std::collections::HashSet::new();
         let mut mgr = MigrationManager::new();
-        let live = MigrationTask {
-            shard: 7,
+        let silent = MigrationTask {
+            shard: 76,
             from_node: self_id,
             to_node: NodeId(2),
             is_master: true,
         };
-        let dead = MigrationTask {
-            shard: 8,
+        let shipping = MigrationTask {
+            shard: 77,
             from_node: self_id,
             to_node: NodeId(2),
             is_master: true,
         };
-        mgr.start_outbound(&[live.clone(), dead.clone()], self_id, &no_keys);
-        mgr.set_snapshot_sequence(&live, 7);
-        mgr.set_snapshot_sequence(&dead, 7);
-        mgr.record_progress(&live, 128, 65_536);
+        mgr.start_outbound(&[silent.clone(), shipping.clone()], self_id, &no_keys);
+        mgr.mark_fenced(&silent, 5);
+        mgr.mark_fenced(&shipping, 5);
+        // Both have shipped real bytes; only one goes on shipping.
+        mgr.record_progress(&silent, 64, 4096);
+        mgr.record_progress(&shipping, 64, 4096);
 
         let mut dwell = std::collections::HashMap::new();
         let mut last_advances = 0u64;
@@ -41755,6 +41794,9 @@ mod tests {
                 .due
                 .is_empty(),
         );
+        // A delta replay lands for `shipping` only. Its own clock restarts;
+        // `silent` has been quiet since the baseline pass.
+        mgr.record_progress(&shipping, 8, 512);
         let pass = reap_pass(
             &mgr,
             &mut last_advances,
@@ -41763,8 +41805,9 @@ mod tests {
         );
         assert_eq!(
             reaped_shards(&pass),
-            vec![8],
-            "the byte-moving task must be spared and the silent one reaped",
+            vec![76],
+            "cumulative bytes must not immunise a task that has gone silent, \
+             and a task still shipping must keep its own clock",
         );
     }
 
@@ -43111,7 +43154,7 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let err = send_delta_ops(&mut stream, 7, &[], 99, 1, None, None)
+        let err = send_delta_ops(&mut stream, 7, &[], 99, 1, None, None, None)
             .expect_err("a STATUS_ERROR delta response must fail the send");
 
         assert!(
@@ -43141,6 +43184,79 @@ mod tests {
         frame.extend_from_slice(&body);
         let (request, _) = RequestFrame::decode(&frame).unwrap();
         request
+    }
+
+    /// W18 (P1-3) — the DELTA path reports its acked work too.
+    ///
+    /// Phase 3 replays the fence window with the task sitting in `Fenced`, a
+    /// stranded-task reap candidate, and moves real bytes doing it. Reporting
+    /// only the baseline stream would leave a delta-replaying worker
+    /// indistinguishable from one whose worker is gone — the same blind spot
+    /// W18 set out to close, one phase later.
+    #[test]
+    fn send_delta_ops_reports_acked_progress() {
+        use crate::protocol::opcodes::STATUS_OK;
+        use crate::replication::protocol::{ReplicaAck, ReplicaOp};
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let req = read_request_frame(&mut conn);
+            let ok = ResponseFrame {
+                request_id: req.request_id,
+                status: STATUS_OK,
+                payload: ReplicaAck::Ok {
+                    through_sequence: 0,
+                }
+                .serialize(),
+            };
+            conn.write_all(&ok.encode()).unwrap();
+        });
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let ops = vec![
+            ReplicaOp::Freeze {
+                tx_key: TxKey { txid: [7u8; 32] },
+                offset: 0,
+                master_generation: 1,
+            },
+            ReplicaOp::Freeze {
+                tx_key: TxKey { txid: [8u8; 32] },
+                offset: 0,
+                master_generation: 1,
+            },
+        ];
+        let reports = std::cell::RefCell::new(Vec::<(u64, u64)>::new());
+        send_delta_ops(
+            &mut stream,
+            7,
+            &ops,
+            99,
+            1,
+            None,
+            None,
+            Some(&|records, bytes| reports.borrow_mut().push((records, bytes))),
+        )
+        .expect("the delta must land");
+        server.join().unwrap();
+
+        let reports = reports.into_inner();
+        assert_eq!(
+            reports.len(),
+            1,
+            "one report per acked sub-batch: {reports:?}",
+        );
+        assert_eq!(reports[0].0, 2, "both ops were acked: {reports:?}");
+        assert!(
+            reports[0].1 > 0,
+            "the wire bytes must be counted: {reports:?}"
+        );
     }
 
     /// Scenario 11 (staging backpressure): a delta sub-batch NAKed `Busy`
@@ -43187,7 +43303,7 @@ mod tests {
             offset: 0,
             master_generation: 1,
         }];
-        send_delta_ops(&mut stream, 7, &ops, 99, 1, None, None)
+        send_delta_ops(&mut stream, 7, &ops, 99, 1, None, None, None)
             .expect("a Busy NAK must back off and retry the same sub-batch, then succeed");
 
         let (first, second) = server.join().unwrap();
