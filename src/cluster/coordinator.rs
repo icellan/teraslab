@@ -2078,6 +2078,14 @@ fn inbound_blocks_orphan_cleanup(mgr: &MigrationManager, shard: u16) -> bool {
     mgr.has_pending_inbound(shard) && !mgr.inbound_is_refused_orphan_fence(shard)
 }
 
+/// Fail `task` and apply `rollback` to the shard table, if the task is still
+/// tracked and `topology_epoch` is still current.
+///
+/// Returns `true` only when the task was failed at the current epoch. A
+/// stale-epoch retirement returns `false` although it DID retire the task: the
+/// batch callers feed this into failure counters and the resync failure
+/// streak, and a stale abort must stay neutral there. A caller that needs to
+/// know whether anything was retired uses [`fail_migration_task_outcome`].
 fn fail_migration_task_current_epoch(
     migration: &Arc<Mutex<MigrationManager>>,
     shard_table: &Arc<ShardTableLock<ShardTable>>,
@@ -2087,6 +2095,48 @@ fn fail_migration_task_current_epoch(
     topology_epoch: u64,
     rollback: impl Into<FailedTaskTableAction>,
 ) -> bool {
+    fail_migration_task_outcome(
+        migration,
+        shard_table,
+        fenced_bm,
+        migrating_bm,
+        task,
+        topology_epoch,
+        rollback,
+    ) == TaskFailOutcome::Failed
+}
+
+/// What [`fail_migration_task_outcome`] did to the task it was handed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskFailOutcome {
+    /// No active entry has the task's full identity. Nothing changed.
+    Untracked,
+    /// The topology epoch has moved on. The task was retired (marked
+    /// `Failed`, fence and dual-write window released) and the shard table
+    /// was left alone.
+    RetiredStale,
+    /// The task was marked `Failed` and the table action was applied.
+    Failed,
+}
+
+impl TaskFailOutcome {
+    /// True when a task was actually retired, on either epoch branch.
+    fn retired(self) -> bool {
+        self != TaskFailOutcome::Untracked
+    }
+}
+
+/// [`fail_migration_task_current_epoch`] with the full outcome, so a caller
+/// can count the stale-epoch retirement the bool form reports as `false`.
+fn fail_migration_task_outcome(
+    migration: &Arc<Mutex<MigrationManager>>,
+    shard_table: &Arc<ShardTableLock<ShardTable>>,
+    fenced_bm: &Arc<crate::cluster::migration::AtomicShardBitmap>,
+    migrating_bm: &Arc<crate::cluster::migration::AtomicShardBitmap>,
+    task: &MigrationTask,
+    topology_epoch: u64,
+    rollback: impl Into<FailedTaskTableAction>,
+) -> TaskFailOutcome {
     let action: FailedTaskTableAction = rollback.into();
     if !migration_epoch_current(shard_table, topology_epoch) {
         if let Some(m) = crate::metrics::migration_metrics() {
@@ -2113,7 +2163,7 @@ fn fail_migration_task_current_epoch(
         // same one `tracked` is checked by. `mark_failed` matches only
         // (shard, from, to), so with a master/replica twin on those endpoints it
         // failed whichever twin came first in `active` — possibly the live one.
-        {
+        let tracked = {
             let mut mgr = migration.lock();
             let tracked = mgr.active_migrations().iter().any(|p| {
                 p.shard == task.shard
@@ -2128,14 +2178,19 @@ fn fail_migration_task_current_epoch(
                 }
                 migrating_bm.clear(task.shard);
             }
-        }
+            tracked
+        };
         tracing::info!(
             shard = task.shard,
             task_epoch = topology_epoch,
             current_epoch = shard_table.read().version,
             "cluster: retiring stale migration task without rolling back the newer table",
         );
-        return false;
+        return if tracked {
+            TaskFailOutcome::RetiredStale
+        } else {
+            TaskFailOutcome::Untracked
+        };
     }
     {
         let mut mgr = migration.lock();
@@ -2151,7 +2206,7 @@ fn fail_migration_task_current_epoch(
                 task_epoch = topology_epoch,
                 "cluster: ignoring untracked migration failure",
             );
-            return false;
+            return TaskFailOutcome::Untracked;
         }
         mgr.mark_failed_exact(task);
         if !mgr.is_shard_fenced(task.shard) {
@@ -2181,7 +2236,7 @@ fn fail_migration_task_current_epoch(
             );
         }
     }
-    true
+    TaskFailOutcome::Failed
 }
 
 /// Issue #46 — fail-safe gate for cluster key-enumeration.
@@ -5477,12 +5532,15 @@ impl ClusterCoordinator {
                                 .store(pass.held_off as u32, Ordering::Relaxed);
                         }
                         // W18b — count what was actually RETIRED, not what was
-                        // nominated. `fail_migration_task_current_epoch` returns
-                        // false when the task is already gone, so incrementing by
-                        // `pass.due.len()` up front made the counter an estimate
-                        // in the one direction that matters: this campaign reads
-                        // "the metric was 0" as "nothing was destroyed", and that
-                        // inference is only sound if the metric counts effects.
+                        // nominated. A nominated task can be gone by the time it
+                        // is failed (the lock is dropped above), so incrementing
+                        // by `pass.due.len()` up front made the counter an
+                        // estimate in the one direction that matters: this
+                        // campaign reads "the metric was 0" as "nothing was
+                        // destroyed", and that inference is only sound if the
+                        // metric counts effects. The count uses the full
+                        // outcome, not the bool wrapper: on a stale epoch the
+                        // wrapper returns false although the task WAS retired.
                         let mut reaped = 0u64;
                         for (task, state) in &pass.due {
                             // W17 P1-1b — name the STATE. This log used to
@@ -5498,7 +5556,7 @@ impl ClusterCoordinator {
                                 state = ?state,
                                 "cluster: reaping migration task stranded with no progress",
                             );
-                            if fail_migration_task_current_epoch(
+                            if fail_migration_task_outcome(
                                 &migration,
                                 &shard_table,
                                 &fenced_bm_event,
@@ -5512,7 +5570,9 @@ impl ClusterCoordinator {
                                 // backfills; a stranded replica task must not
                                 // roll back the shard.
                                 failed_task_table_action(task),
-                            ) {
+                            )
+                            .retired()
+                            {
                                 reaped += 1;
                             }
                         }
@@ -28607,6 +28667,96 @@ mod tests {
                 Some(MigrationState::Preparing),
                 "epoch {task_epoch}/{table_version}: the live twin (replica) must be untouched",
             );
+        }
+    }
+
+    /// W18b M-1 — the outcome must say what was DONE, so the reaper's
+    /// `migration_stranded_reaped_total` counts every task it retired.
+    ///
+    /// The stale-epoch branch retires a tracked task (marks it `Failed`,
+    /// releases its fence and dual-write window) and leaves the table alone.
+    /// The bool wrapper reports that as `false` on purpose, so a stale abort
+    /// neither extends nor resets a resync failure streak. The reaper, though,
+    /// read that `false` as "nothing destroyed" and did not count it.
+    #[test]
+    fn fail_outcome_distinguishes_stale_retirement_from_untracked() {
+        use crate::cluster::migration::MigrationState;
+        let shard = 7;
+        let task = MigrationTask {
+            shard,
+            from_node: NodeId(1),
+            to_node: NodeId(2),
+            is_master: true,
+        };
+        // (task epoch, register the task?, expected outcome, wrapper result)
+        for (task_epoch, tracked, want, want_bool) in [
+            (2u64, true, TaskFailOutcome::RetiredStale, false),
+            (2, false, TaskFailOutcome::Untracked, false),
+            (3, true, TaskFailOutcome::Failed, true),
+            (3, false, TaskFailOutcome::Untracked, false),
+        ] {
+            for use_wrapper in [false, true] {
+                let shard_table = Arc::new(ShardTableLock::new(ShardTable::compute_with_epoch(
+                    &[NodeId(1), NodeId(2)],
+                    2,
+                    3,
+                    1,
+                )));
+                let migration = Arc::new(Mutex::new(MigrationManager::new()));
+                let fenced_bm = Arc::new(crate::cluster::migration::AtomicShardBitmap::new());
+                let migrating_bm = Arc::new(crate::cluster::migration::AtomicShardBitmap::new());
+                if tracked {
+                    migration.lock().start_outbound(
+                        std::slice::from_ref(&task),
+                        NodeId(1),
+                        &std::collections::HashSet::new(),
+                    );
+                }
+                if use_wrapper {
+                    assert_eq!(
+                        fail_migration_task_current_epoch(
+                            &migration,
+                            &shard_table,
+                            &fenced_bm,
+                            &migrating_bm,
+                            &task,
+                            task_epoch,
+                            FailedTaskTableAction::None,
+                        ),
+                        want_bool,
+                        "wrapper, epoch {task_epoch}, tracked {tracked}",
+                    );
+                } else {
+                    assert_eq!(
+                        fail_migration_task_outcome(
+                            &migration,
+                            &shard_table,
+                            &fenced_bm,
+                            &migrating_bm,
+                            &task,
+                            task_epoch,
+                            FailedTaskTableAction::None,
+                        ),
+                        want,
+                        "epoch {task_epoch}, tracked {tracked}",
+                    );
+                }
+                let state = migration
+                    .lock()
+                    .active_migrations()
+                    .first()
+                    .map(|p| p.state.clone());
+                let expected_state = tracked.then_some(MigrationState::Failed);
+                assert_eq!(
+                    state, expected_state,
+                    "epoch {task_epoch}, tracked {tracked}: a tracked task is retired either way",
+                );
+                assert_eq!(
+                    want.retired(),
+                    tracked,
+                    "retired() must be true exactly when a task was retired",
+                );
+            }
         }
     }
 
