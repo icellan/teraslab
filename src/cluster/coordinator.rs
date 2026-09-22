@@ -41728,6 +41728,62 @@ mod tests {
         }
     }
 
+    /// The live-drain regression: scenario 09's node3 mid-drain shape, 2904
+    /// genuinely-live tasks (1680 `Preparing`, 1224 `Streaming`), every one at
+    /// `total_records == 0` because an empty shard's handoff moves nothing.
+    ///
+    /// A previous wave destroyed 4877 in-flight tasks by reaping on dwell
+    /// alone, so this shape must stay untouched from BOTH directions: the
+    /// `queue_is_being_served` guard spares the queued tasks because workers
+    /// are streaming, and the idle clock is reset by the handshakes landing
+    /// and the queued tasks taking their slots.
+    #[test]
+    fn stranded_reap_spares_a_2904_task_drain() {
+        let self_id = NodeId(1);
+        let no_keys = std::collections::HashSet::new();
+        let mut mgr = MigrationManager::new();
+        let tasks: Vec<MigrationTask> = (0..2904u16)
+            .map(|shard| MigrationTask {
+                shard,
+                from_node: self_id,
+                to_node: NodeId(2),
+                is_master: true,
+            })
+            .collect();
+        mgr.start_outbound(&tasks, self_id, &no_keys);
+        for task in &tasks[..1224] {
+            mgr.set_snapshot_sequence(task, 7);
+        }
+
+        let mut dwell = std::collections::HashMap::new();
+        let mut last_advances = 0u64;
+        let t0 = std::time::Instant::now();
+        assert!(
+            reap_pass(&mgr, &mut last_advances, &mut dwell, t0)
+                .due
+                .is_empty(),
+        );
+        // Four passes, each one past the 45 s deadline on wall clock since the
+        // drain began, with a handshake landing and a queued task promoted
+        // between each.
+        for round in 0..4usize {
+            mgr.mark_complete(&tasks[round]);
+            mgr.set_snapshot_sequence(&tasks[1224 + round], 9);
+            let pass = reap_pass(
+                &mgr,
+                &mut last_advances,
+                &mut dwell,
+                t0 + Duration::from_secs(40 * (round as u64 + 1)),
+            );
+            assert!(
+                pass.due.is_empty(),
+                "round {round}: reaped {} task(s) out of a live drain: {:?}",
+                pass.due.len(),
+                &pass.due[..pass.due.len().min(4)],
+            );
+        }
+    }
+
     /// W18b — the reap deadline is SHORTER than one sanctioned socket read, so
     /// no state a worker can block in may be reapable on it.
     ///
