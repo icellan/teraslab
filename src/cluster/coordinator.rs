@@ -20372,7 +20372,20 @@ fn send_delta_ops(
     // sub-batches sequentially on this stream, acking each. A delta set
     // that already fits passes through as a single sub-batch.
     for sub in batch.split_for_wire(crate::replication::protocol::REPLICA_SEND_BUDGET) {
-        let sub_records = sub.ops.len() as u64;
+        // Records, not wire ops: a chunked op counts once, on the sub-batch
+        // carrying its LAST fragment (the one that completes the record).
+        let sub_records = sub
+            .ops
+            .iter()
+            .filter(|op| match op {
+                crate::replication::protocol::ReplicaOp::OpChunk {
+                    chunk_index,
+                    chunk_count,
+                    ..
+                } => chunk_index.saturating_add(1) == *chunk_count,
+                _ => true,
+            })
+            .count() as u64;
         let payload = sub.serialize();
         let sub_bytes = payload.len() as u64;
         let request = RequestFrame {
@@ -43557,6 +43570,103 @@ mod tests {
         assert!(
             reports[0].1 > 0,
             "the wire bytes must be counted: {reports:?}"
+        );
+    }
+
+    /// W18b M-3 — the delta path credits RECORDS, not wire fragments.
+    ///
+    /// `split_for_wire` turns an oversized Create into several `OpChunk` ops.
+    /// Counting every wire op as a record credited one Create as N records to
+    /// `migrated_records` and `/status records_transferred`. A chunked op now
+    /// counts once, on the sub-batch that carries its last fragment, which is
+    /// the point where the whole record has been acked.
+    #[test]
+    fn send_delta_ops_counts_a_chunked_op_as_one_record() {
+        use crate::protocol::opcodes::STATUS_OK;
+        use crate::replication::protocol::{CHUNK_PAYLOAD_MAX, ReplicaAck, ReplicaOp};
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Ack every frame until the client hangs up; return how many arrived.
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut frames = 0u32;
+            loop {
+                let mut header = [0u8; 4];
+                if conn.read_exact(&mut header).is_err() {
+                    return frames;
+                }
+                let len = u32::from_le_bytes(header) as usize;
+                let mut body = vec![0u8; len];
+                conn.read_exact(&mut body).unwrap();
+                let mut frame = header.to_vec();
+                frame.extend_from_slice(&body);
+                let (req, _) = RequestFrame::decode(&frame).unwrap();
+                frames += 1;
+                let ok = ResponseFrame {
+                    request_id: req.request_id,
+                    status: STATUS_OK,
+                    payload: ReplicaAck::Ok {
+                        through_sequence: 0,
+                    }
+                    .serialize(),
+                };
+                conn.write_all(&ok.encode()).unwrap();
+            }
+        });
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let big = ReplicaOp::Create {
+            tx_key: TxKey { txid: [9u8; 32] },
+            metadata_bytes: vec![0x11; 64],
+            utxo_hashes: vec![[0x22; 32]],
+            cold_data: Some(vec![0x33; CHUNK_PAYLOAD_MAX + CHUNK_PAYLOAD_MAX / 2]),
+            is_external: false,
+        };
+        let fragments = big.clone().split_for_wire().len();
+        assert!(fragments >= 2, "fixture must actually chunk: {fragments}");
+        let ops = vec![
+            ReplicaOp::Freeze {
+                tx_key: TxKey { txid: [7u8; 32] },
+                offset: 0,
+                master_generation: 1,
+            },
+            big,
+        ];
+        let reports = std::cell::RefCell::new(Vec::<(u64, u64)>::new());
+        send_delta_ops(
+            &mut stream,
+            7,
+            &ops,
+            99,
+            1,
+            None,
+            None,
+            Some(&|records, bytes| reports.borrow_mut().push((records, bytes))),
+        )
+        .expect("the delta must land");
+        drop(stream);
+        let frames = server.join().unwrap();
+
+        let reports = reports.into_inner();
+        let records: u64 = reports.iter().map(|r| r.0).sum();
+        assert_eq!(
+            records, 2,
+            "one Freeze plus one Create ({fragments} fragments) is two records: {reports:?}",
+        );
+        let bytes: u64 = reports.iter().map(|r| r.1).sum();
+        assert!(
+            bytes > CHUNK_PAYLOAD_MAX as u64,
+            "every acked sub-batch's bytes still count: {reports:?}",
+        );
+        assert!(
+            reports.len() <= frames as usize,
+            "at most one report per acked sub-batch ({frames} frames): {reports:?}",
         );
     }
 
