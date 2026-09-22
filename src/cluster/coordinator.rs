@@ -5445,13 +5445,18 @@ impl ClusterCoordinator {
                     // have sat in a transient state making no progress for
                     // longer than any real handoff takes — and, since W17, with
                     // the whole migration pipeline idle for that long, not
-                    // merely the one task. W18 — "the queue is being served" is
-                    // that idle clock and nothing else: a task sitting in
-                    // `Streaming` used to count as proof of a working pool, and
-                    // in CI runs 33129086895 / 33129095516 a queue of 1152
-                    // zero-progress corpses proved itself alive that way and
-                    // was never considered at all. See
-                    // `stranded_tasks_due_for_reap`.
+                    // merely the one task. W18 adds the per-task half: a task
+                    // whose own `bytes_sent`/`migrated_records` moved since the
+                    // last pass has a worker alive behind it and keeps its
+                    // clock, which is only meaningful now that
+                    // `record_progress` has production callers at all.
+                    //
+                    // W18b — `Streaming` is deliberately NOT reapable and the
+                    // `queue_is_being_served` guard stays. Both were briefly
+                    // removed on a misreading of CI runs 33129086895 /
+                    // 33129095516, whose logs show the "stranded" tasks were an
+                    // in-flight batch against a saturated target. See
+                    // `task_is_stranded_candidate`.
                     {
                         let pass = stranded_tasks_due_for_reap(
                             mgr.active_migrations(),
