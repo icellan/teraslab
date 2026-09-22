@@ -2304,6 +2304,13 @@ impl MigrationManager {
     }
 
     /// Mark records as migrated for a task identified by (shard, from, to).
+    ///
+    /// W18 — called from `stream_shard_baseline` once per ACKED batch chunk.
+    /// It is the migration pipeline's liveness heartbeat in two places at once:
+    /// the per-task `bytes_sent`/`migrated_records` that exclude this task from
+    /// the stranded-task reaper, and (when either is non-zero)
+    /// [`Self::pipeline_advances`], which resets the reaper's idle clock for
+    /// the whole queue. A zero/zero call is not an advance: nothing moved.
     pub fn record_progress(&mut self, task: &MigrationTask, records: u64, bytes: u64) {
         let is_master = self
             .find_task_mut(task)
@@ -2853,15 +2860,15 @@ impl MigrationManager {
     /// `Fenced` ([`Self::mark_fenced_with_origin`]), or completing
     /// ([`Self::mark_complete`]).
     ///
-    /// [`Self::record_progress`] bumps it too, but is DEAD CODE today: the repo
-    /// has no production caller (Phase 1 discards the count
-    /// `stream_shard_baseline` returns), so no live migration ever carries
-    /// `bytes_sent`/`migrated_records` above zero. That is a pre-existing gap
-    /// with consequences beyond this counter — see
-    /// `task_is_stranded_candidate`, whose "progress-carrying tasks are
-    /// excluded" guard has therefore never excluded anything, and `/status`,
-    /// which reports `records_transferred: 0` forever. Do not read this line as
-    /// a live source until that is wired.
+    /// [`Self::record_progress`] bumps it too, and as of W18 that IS a live
+    /// source: `stream_shard_baseline` reports every acked batch chunk through
+    /// it, so a long single-shard stream now advances the pipeline from the
+    /// inside instead of emitting nothing between `set_snapshot_sequence` and
+    /// its completion handshake. Until W18 it was dead code — no production
+    /// caller at all — which left every live task at
+    /// `bytes_sent == migrated_records == 0`, made
+    /// `task_is_stranded_candidate`'s per-task progress filter exclude nothing,
+    /// and reported `records_transferred: 0` forever on `/status`.
     ///
     /// Never resets and never decreases, so a sampler that misses ticks —
     /// the coordinator event loop routinely stalls ten seconds under I/O
