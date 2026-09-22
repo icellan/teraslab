@@ -1873,13 +1873,47 @@ impl DispatchPool {
         }
     }
 
-    /// Stop the pool: wake every shard's workers so they observe the drained
-    /// queue and exit, then join them all. Called on server shutdown.
-    fn shutdown(&self) {
+    /// Mark the pool closed and wake every shard's parked workers, WITHOUT
+    /// joining. Split out of [`Self::shutdown`] so the wake ordering can be
+    /// tested on its own: with the join attached, a blocked worker makes
+    /// `shutdown` hang either way and the test cannot tell a delivered wakeup
+    /// from a lost one.
+    ///
+    /// The queue lock is held across the notify on purpose; see
+    /// [`Self::shutdown`] for the lost wakeup that closes.
+    fn close_and_wake(&self) {
         self.closed.store(true, Ordering::Release);
         for shard in &self.shards {
+            let _queue = shard.queue.lock();
             shard.not_empty.notify_all();
         }
+    }
+
+    /// Stop the pool: wake every shard's workers so they observe the drained
+    /// queue and exit, then join them all. Called on server shutdown.
+    ///
+    /// # The lost wakeup this takes the queue lock for
+    ///
+    /// [`Self::recv`] checks `closed` WHILE HOLDING the shard's queue lock and
+    /// only then parks on the condvar. Notifying without that lock leaves a
+    /// window between the check and the park in which the notify reaches
+    /// nobody: the worker has already decided not to exit, is not yet waiting,
+    /// and then sleeps forever on a condvar no one will signal again — so
+    /// `shutdown` blocks in `join` for good. Measured at HEAD before this fix:
+    /// `sharded_pool_shutdown_drains_and_joins_all_shards` hung 3 times in 25
+    /// consecutive runs, and once in a full `cargo test --all` (stack: 12
+    /// workers parked in `DispatchPool::recv` -> `Condvar::wait`, main thread
+    /// in `shutdown` -> `JoinHandle::join`).
+    ///
+    /// Taking the lock closes the window by construction: either this call
+    /// takes it first (the worker then reads `closed == true` before parking
+    /// and returns `None`), or the worker already holds it and is inside
+    /// `wait`, which released it — and a waiting worker cannot miss the
+    /// notify. Holding the lock across `notify_all` cannot deadlock: `recv`
+    /// releases the queue lock before dispatching anything, so no worker can
+    /// hold it while blocked on work.
+    fn shutdown(&self) {
+        self.close_and_wake();
         let handles = std::mem::take(&mut *self.workers.lock());
         for h in handles {
             let _ = h.join();
@@ -3330,6 +3364,49 @@ mod tests {
         // test under the harness timeout.
         pool.shutdown();
         // Idempotent: a second shutdown after workers are gone is a no-op.
+        pool.shutdown();
+    }
+
+    /// `shutdown` must not be able to slip its wakeup between a worker's
+    /// `closed` check and its park — the lost wakeup that hung this suite.
+    ///
+    /// `recv` holds the shard's queue lock across `if closed { return None }`
+    /// and `not_empty.wait(&mut q)`. Notifying without that lock can land in
+    /// between, waking nobody, and the worker then sleeps on a condvar that is
+    /// never signalled again while `shutdown` blocks forever in `join`. At HEAD
+    /// before the fix this reproduced 3 times in 25 runs of the test above.
+    ///
+    /// Driven deterministically rather than by repetition: the test holds the
+    /// shard lock itself, which is exactly the state a worker is in during that
+    /// window, and asserts the WAKE cannot get past it. It drives
+    /// `close_and_wake` rather than `shutdown` on purpose — `shutdown` also
+    /// joins, and a worker blocked on the held lock stalls the join whether or
+    /// not the notify was lost, which would make this assertion vacuous (it
+    /// was, on the first attempt: the mutation passed).
+    #[test]
+    fn pool_wake_cannot_notify_past_a_worker_holding_the_queue_lock() {
+        let engine = Arc::new(test_engine());
+        let pool = Arc::new(DispatchPool::new(2, 1, engine, None, None, None, 1024));
+        // Stand in for a worker that has read `closed == false` and is about to
+        // park: it holds the queue lock and is not yet waiting.
+        let held = pool.shards[0].queue.lock();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waking = Arc::clone(&pool);
+        let waker = std::thread::spawn(move || {
+            waking.close_and_wake();
+            let _ = tx.send(());
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the wake ran while a worker held the queue lock — a notify sent \
+             there lands between the closed check and the park, and is lost",
+        );
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the wake must complete once the queue lock is released");
+        waker.join().expect("the waking thread must not panic");
         pool.shutdown();
     }
 
