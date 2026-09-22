@@ -5465,11 +5465,15 @@ impl ClusterCoordinator {
                         if let Some(m) = crate::metrics::migration_metrics() {
                             m.migration_stranded_held_off
                                 .store(pass.held_off as u32, Ordering::Relaxed);
-                            if !pass.due.is_empty() {
-                                m.migration_stranded_reaped_total
-                                    .inc_by(pass.due.len() as u64);
-                            }
                         }
+                        // W18b — count what was actually RETIRED, not what was
+                        // nominated. `fail_migration_task_current_epoch` returns
+                        // false when the task is already gone, so incrementing by
+                        // `pass.due.len()` up front made the counter an estimate
+                        // in the one direction that matters: this campaign reads
+                        // "the metric was 0" as "nothing was destroyed", and that
+                        // inference is only sound if the metric counts effects.
+                        let mut reaped = 0u64;
                         for (task, state) in &pass.due {
                             // W17 P1-1b — name the STATE. This log used to
                             // hardcode "stranded in Fenced" for both candidate
@@ -5484,7 +5488,7 @@ impl ClusterCoordinator {
                                 state = ?state,
                                 "cluster: reaping migration task stranded with no progress",
                             );
-                            fail_migration_task_current_epoch(
+                            if fail_migration_task_current_epoch(
                                 &migration,
                                 &shard_table,
                                 &fenced_bm_event,
@@ -5498,7 +5502,14 @@ impl ClusterCoordinator {
                                 // backfills; a stranded replica task must not
                                 // roll back the shard.
                                 failed_task_table_action(task),
-                            );
+                            ) {
+                                reaped += 1;
+                            }
+                        }
+                        if reaped != 0
+                            && let Some(m) = crate::metrics::migration_metrics()
+                        {
+                            m.migration_stranded_reaped_total.inc_by(reaped);
                         }
                     }
                     // Drop pending inbounds for shards this node does not hold.
@@ -18615,7 +18626,6 @@ fn exchange_frame_with_busy_retry(
 ///
 /// `still_current` is the migration-epoch fence handed to the per-sub-batch
 /// Busy retry loop — see [`exchange_frame_with_busy_retry`].
-#[allow(clippy::too_many_arguments)]
 /// W18 — `progress` is the PER-TASK LIVENESS SINK. It is invoked once per
 /// acked batch chunk with `(records, bytes)` actually put on the wire and
 /// accepted, and production passes a closure forwarding them to
@@ -18639,6 +18649,7 @@ fn exchange_frame_with_busy_retry(
 ///
 /// Passing `None` means "this stream is not tracked by a migration task", and
 /// is correct only for a caller with no manager entry to credit.
+#[allow(clippy::too_many_arguments)]
 fn stream_shard_baseline(
     task: &MigrationTask,
     shard_keys: &[&TxKey],
@@ -20262,6 +20273,7 @@ fn shard_membership_changed_in_window(
 /// target. Phase 3 moves real bytes with the task sitting in `Fenced` — a
 /// candidate state for the stranded-task reaper — so a delta replay that
 /// reported nothing would look identical to a task whose worker is gone.
+#[allow(clippy::too_many_arguments)]
 fn send_delta_ops(
     stream: &mut TcpStream,
     shard: u16,

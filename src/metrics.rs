@@ -1447,6 +1447,12 @@ pub struct MigrationMetrics {
     /// re-plan — and NOTHING metered it, so the only evidence was a log line
     /// that hardcoded the wrong state. Pair a burst with the reap log's `state`
     /// field to tell which candidate path fired.
+    ///
+    /// W18b — counts tasks actually RETIRED, not nominated: it is incremented
+    /// per task whose `fail_migration_task_current_epoch` returned true. It was
+    /// previously incremented by the whole candidate list before any of them
+    /// were applied, which made "the metric was 0" weaker evidence than this
+    /// campaign has repeatedly read it as.
     pub migration_stranded_reaped_total: PaddedCounter,
     /// W17 — stranded-task candidates whose ABSOLUTE dwell has passed
     /// `STRANDED_TASK_REAP_AFTER` but which are still held off because the
